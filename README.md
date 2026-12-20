@@ -12,7 +12,12 @@ Design: [docs/superpowers/specs/2026-11-08-ipv6-slaac-logger-design.md](docs/sup
 |---|---|
 | `collector`: RFC 9686 server, option-148 responder, SQLite store, syslog forwarding, query | implemented |
 | `agent`: cross-platform RFC 9686 client (macOS, Windows, Linux) | implemented |
-| `collector`: ND/RA sniffer for hosts that can't run the agent (Linux) | implemented |
+| `collector`: ND/RA sniffer — MAC↔IPv6 from passive NDP traffic (Linux) | implemented |
+| `collector`: ARP sniffer — MAC↔IPv4 sightings alongside IPv6 (Linux, sniff role) | implemented |
+| `collector`: `reg.silent` — inferred de-registration after missed heartbeats | implemented |
+| `collector`: Prometheus `/metrics` endpoint | implemented |
+| `collector`: authenticated REST query API | implemented |
+| `collector`: outbound webhooks (NetBox, Nautobot, alerting) | implemented |
 | Release packaging | planned |
 
 ## Build
@@ -86,10 +91,24 @@ Look up an address:
 
 ```sh
 slaac-logger-collector query -addr 2001:db8:10::5 -at 2026-11-08T21:00:00Z
+slaac-logger-collector query -sightings          # all live ND + ARP sightings
+slaac-logger-collector query -silent             # bindings flagged as reg.silent
 ```
 
 `query` reads the database in the state directory (mode 0750), so run it as
 root or as a member of the `slaac-logger` group.
+
+### Presumed-silent bindings (`reg.silent`)
+
+When a binding has not renewed for `registrar.silent_timeout` (default 3 h),
+the collector fires a `reg.silent` event at severity Notice and sets a
+`silenced` flag on the binding. The binding is not deleted; it stays live until
+it expires. The flag is cleared automatically when the host next renews.
+
+`reg.silent` fills the gap left by hosts that disappear without sending a
+de-registration (hard power-off, OS reinstall, macOS infinite-lifetime SLAAC).
+
+Set `silent_timeout = "0"` to disable the feature.
 
 ## Agent
 
@@ -174,11 +193,26 @@ misses most DAD and solicited-node traffic. On managed networks a SPAN/mirror
 port or a trunk is required. A host that never sends ND traffic the sniffer can
 see produces no sightings.
 
-Events: `nd.new` (a MAC is seen using an address), `nd.conflict` (an address
-now belongs to a different MAC; carries `prev_mac`), `nd.expire` (not seen for
-`idle_timeout`), `ra.seen` (a new router) and `ra.change` (its M/O flags or
-prefix set changed). Tuning is in the `[sniffer]` block of the example config.
-`query` shows sightings and the MACs seen using an address at `-at`.
+Events: `nd.new` (a MAC is seen using an IPv6 address), `nd.conflict` (an
+address now belongs to a different MAC; carries `prev_mac`), `nd.expire` (not
+seen for `idle_timeout`), `ra.seen` (a new router) and `ra.change` (its M/O
+flags or prefix set changed). Tuning is in the `[sniffer]` block of the example
+config. `query` shows sightings and the MACs seen using an address at `-at`.
+
+### ARP sniffer (MAC ↔ IPv4)
+
+When the `sniff` role is active on a SPAN port, the sniffer also captures ARP
+frames and records MAC ↔ IPv4 sightings in the same `sightings` table alongside
+the IPv6 sightings. This fills out the complete L2/L3 picture on dual-stacked
+networks and is the basis for forensic MAC-to-any-address queries.
+
+Events: `arp.new`, `arp.conflict` (MAC changed for an IPv4 address — potential
+ARP spoofing), `arp.expire`. ARP probes (sender IP `0.0.0.0`) and
+non-IPv4-over-Ethernet ARP frames are dropped. Gratuitous ARP is recorded as
+kind `garp`.
+
+Set `log_arp = false` in the `[sniffer]` block to suppress `arp.*` events while
+still recording sightings (default `true`).
 
 ### Limits
 
@@ -258,13 +292,82 @@ registrar's. Each name has exactly one owner, and a test enforces that.
 | `frames` | Frames read from the sniffed interfaces (summed over interfaces). |
 | `nd_malformed` | Frames that passed the kernel filter but failed ND parsing or the RFC 4861 §6.1 validity checks: truncated Ethernet, VLAN or IPv6 header, ND message shorter than its minimum length, IP version not 6, payload length beyond the frame, hop limit not 255, bad checksum, nonzero code, bad option lengths, invalid Prefix Information prefix length, multicast NS/NA target, malformed DAD. |
 | `nd_not_nd` | Frames that passed the kernel filter but are not Neighbor Discovery. |
-| `nd_sightings` | New (MAC, address, link, VLAN) sightings admitted. |
+| `nd_sightings` | New (MAC, IPv6 address, link, VLAN) ND sightings admitted. |
+| `arp_sightings` | New (MAC, IPv4 address, link, VLAN) ARP sightings admitted. |
 | `nd_suppressed` | `nd.new`/`nd.conflict` events not logged because of the 20/s rate cap. |
 | `sniff_overflow` | New sightings dropped because `max_entries` live sightings were held. |
 | `ra_seen_total` | Valid RAs observed (link-local source). |
 | `ra_overflow` | RAs from new routers dropped because `max_routers` routers were tracked. |
 | `ra_suppressed` | `ra.seen`/`ra.change` events not logged because of the 2/s rate cap (the router row is still written). |
 | `nd_invalid` | RAs ignored because the source address was not link-local. |
+
+## Integration
+
+All three integration endpoints are **off by default**. Add the relevant blocks
+to `collector.toml` to enable them.
+
+### Prometheus metrics
+
+```toml
+[metrics]
+addr = "127.0.0.1:9686"   # binds to loopback; no auth needed at this scope
+```
+
+Exposes all operational counters (`nd_sightings`, `arp_sightings`, `received`,
+`rejected`, `rate_limited`, `dropped`, `frames`, …) as Prometheus counters, plus
+two gauges: `slaac_logger_active_bindings` and `slaac_logger_live_sightings`.
+Point LibreNMS, Alertmanager, or any Prometheus-compatible scraper at this
+address.
+
+### REST query API
+
+```toml
+[api]
+addr  = "127.0.0.1:8686"
+token = "change-me"
+# tls_cert = "/etc/slaac-logger/api.crt"
+# tls_key  = "/etc/slaac-logger/api.key"
+```
+
+Requires `Authorization: Bearer <token>` on every request. The collector warns
+at startup if the address is non-loopback and no TLS certificate is configured.
+
+| Endpoint | Description |
+|---|---|
+| `GET /v1/bindings[?addr=\|mac=\|duid=]` | Current RFC 9686 bindings; no filter returns all |
+| `GET /v1/sightings[?addr=\|mac=]` | Live ND + ARP sightings; no filter returns all |
+| `GET /v1/events?addr=\|mac=\|duid=[&from=&to=]` | Event history with time range |
+| `GET /v1/events[?limit=N]` | Most recent N events (default 100, max 1000) |
+| `GET /v1/hosts?addr=\|mac=\|duid=` | Joined binding + sighting view |
+| `GET /v1/status` | Counters snapshot + uptime |
+
+Use this endpoint for NetBox/Nautobot pull-based IPAM sync: a Nautobot Job or
+custom script calls `GET /v1/bindings` and upserts IP Address records on a
+schedule. Connect Grafana to the API with the
+[JSON Datasource plugin](https://grafana.com/grafana/plugins/simpod-json-datasource/)
+for dashboard display.
+
+### Outbound webhooks
+
+```toml
+[[webhook]]
+url         = "https://nautobot.example.net/api/extras/webhooks/receive/"
+events      = ["reg.add", "reg.change", "reg.expire", "reg.silent"]
+token       = "nautobot-api-token"
+auth_header = "Token"      # Nautobot/NetBox convention; use "Bearer" for other targets
+# timeout     = "10s"
+# retry_max   = 3
+# queue_depth = 1000
+```
+
+Each `[[webhook]]` block delivers matching events to one HTTP endpoint. Use the
+push model for DNS PTR automation: when `reg.add` fires the Nautobot Job creates
+the IP Address record and PTR; when `reg.expire` or `reg.silent` fires it removes
+them. Multiple blocks are supported for different destinations and event filters.
+
+The webhook payload is the standard event JSON (identical to the syslog CEE
+body). Delivery is async and never blocks registrations; retries use exponential
+backoff up to `retry_max` attempts.
 
 ## Test
 
