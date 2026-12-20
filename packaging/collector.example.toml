@@ -73,3 +73,24 @@ address = "/dev/log"
 # type    = "tls"
 # address = "rsyslog.example.net:6514"
 # ca_file = "/etc/slaac-logger/ca.pem"
+
+# Prometheus metrics endpoint (optional; omit to disable)
+# [metrics]
+# addr = "127.0.0.1:9686"
+
+# Authenticated REST query API (optional; omit to disable)
+# [api]
+# addr     = "127.0.0.1:8686"
+# token    = "change-me"
+# tls_cert = "/etc/slaac-logger/api.crt"
+# tls_key  = "/etc/slaac-logger/api.key"
+
+# Outbound webhook (zero or more blocks; push model for NetBox/Nautobot)
+# [[webhook]]
+# url         = "https://nautobot.example.net/api/extras/webhooks/receive/"
+# events      = ["reg.add", "reg.change", "reg.expire", "reg.silent"]
+# token       = "nautobot-api-token"
+# auth_header = "Token"   # Nautobot/NetBox convention; use "Bearer" for other targets
+# timeout     = "10s"
+# retry_max   = 3
+# queue_depth = 1000

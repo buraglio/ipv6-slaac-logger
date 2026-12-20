@@ -115,3 +115,52 @@ func TestSnifferDefaultsAndLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigMetricsDefault(t *testing.T) {
+	c, err := Load(write(t, ""))
+	if err != nil || c.Metrics.Addr != "" {
+		t.Fatalf("metrics default: addr=%q err=%v", c.Metrics.Addr, err)
+	}
+}
+
+func TestConfigAPITokenRequired(t *testing.T) {
+	if _, err := Load(write(t, "[api]\naddr=\"127.0.0.1:8686\"\ntoken=\"\"\n")); err == nil {
+		t.Fatal("expected error when api.addr set but token empty")
+	}
+	// addr set + token set = OK
+	if _, err := Load(write(t, "[api]\naddr=\"127.0.0.1:8686\"\ntoken=\"secret\"\n")); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestConfigWebhookDefaults(t *testing.T) {
+	c, err := Load(write(t, "[[webhook]]\nurl=\"https://example.com/hook\"\nevents=[\"reg.add\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Webhooks) != 1 {
+		t.Fatalf("want 1 webhook, got %d", len(c.Webhooks))
+	}
+	w := c.Webhooks[0]
+	if w.TimeoutDuration() != 10*time.Second {
+		t.Errorf("timeout = %v, want 10s", w.TimeoutDuration())
+	}
+	if w.EffectiveAuthHeader() != "Token" {
+		t.Errorf("auth_header = %q, want Token", w.EffectiveAuthHeader())
+	}
+	if w.RetryMax != 3 {
+		t.Errorf("retry_max = %d, want 3", w.RetryMax)
+	}
+	if w.QueueDepth != 1000 {
+		t.Errorf("queue_depth = %d, want 1000", w.QueueDepth)
+	}
+}
+
+func TestConfigWebhookURLRequired(t *testing.T) {
+	if _, err := Load(write(t, "[[webhook]]\nevents=[\"reg.add\"]\n")); err == nil {
+		t.Fatal("expected error when webhook url is empty")
+	}
+	if _, err := Load(write(t, "[[webhook]]\nurl=\"https://x.com\"\n")); err == nil {
+		t.Fatal("expected error when webhook events is empty")
+	}
+}

@@ -27,14 +27,57 @@ var (
 )
 
 type Config struct {
-	StateDir      string      `toml:"state_dir"`
-	ListenAddr    string      `toml:"listen_addr"`
-	RetentionDays int         `toml:"retention_days"`
-	Interfaces    []Interface `toml:"interface"`
-	Registrar     Registrar   `toml:"registrar"`
-	Vendor        Vendor      `toml:"vendor"`
-	Sniffer       Sniffer     `toml:"sniffer"`
-	Log           Log         `toml:"log"`
+	StateDir      string          `toml:"state_dir"`
+	ListenAddr    string          `toml:"listen_addr"`
+	RetentionDays int             `toml:"retention_days"`
+	Interfaces    []Interface     `toml:"interface"`
+	Registrar     Registrar       `toml:"registrar"`
+	Vendor        Vendor          `toml:"vendor"`
+	Sniffer       Sniffer         `toml:"sniffer"`
+	Log           Log             `toml:"log"`
+	Metrics       Metrics         `toml:"metrics"`
+	API           API             `toml:"api"`
+	Webhooks      []WebhookConfig `toml:"webhook"`
+}
+
+// Metrics configures the Prometheus /metrics endpoint (empty Addr = disabled).
+type Metrics struct {
+	Addr string `toml:"addr"`
+}
+
+// API configures the authenticated REST query endpoint (empty Addr = disabled).
+type API struct {
+	Addr    string `toml:"addr"`
+	Token   string `toml:"token"`
+	TLSCert string `toml:"tls_cert"`
+	TLSKey  string `toml:"tls_key"`
+}
+
+// WebhookConfig describes one outbound webhook destination.
+type WebhookConfig struct {
+	URL        string   `toml:"url"`
+	Events     []string `toml:"events"`
+	Token      string   `toml:"token"`
+	AuthHeader string   `toml:"auth_header"` // default "Token"
+	Timeout    string   `toml:"timeout"`     // default "10s"
+	RetryMax   int      `toml:"retry_max"`   // default 3
+	QueueDepth int      `toml:"queue_depth"` // default 1000
+}
+
+// TimeoutDuration parses Timeout; returns 10s when empty or unparseable.
+func (w WebhookConfig) TimeoutDuration() time.Duration {
+	if d, err := time.ParseDuration(w.Timeout); err == nil && d > 0 {
+		return d
+	}
+	return 10 * time.Second
+}
+
+// EffectiveAuthHeader returns the Authorization header scheme; defaults to "Token".
+func (w WebhookConfig) EffectiveAuthHeader() string {
+	if w.AuthHeader == "" {
+		return "Token"
+	}
+	return w.AuthHeader
 }
 
 type Interface struct {
@@ -227,6 +270,26 @@ func (c *Config) Validate() error {
 	}
 	if c.Sniffer.MaxRouters < 10 {
 		return errors.New("config: sniffer.max_routers must be at least 10")
+	}
+	if c.API.Addr != "" && c.API.Token == "" {
+		return errors.New("config: api.token is required when api.addr is set")
+	}
+	for i, w := range c.Webhooks {
+		if w.URL == "" {
+			return fmt.Errorf("config: webhook[%d]: url is required", i)
+		}
+		if len(w.Events) == 0 {
+			return fmt.Errorf("config: webhook[%d]: events must not be empty", i)
+		}
+		if c.Webhooks[i].RetryMax == 0 {
+			c.Webhooks[i].RetryMax = 3
+		}
+		if c.Webhooks[i].QueueDepth == 0 {
+			c.Webhooks[i].QueueDepth = 1000
+		}
+		if c.Webhooks[i].Timeout == "" {
+			c.Webhooks[i].Timeout = "10s"
+		}
 	}
 	return nil
 }
