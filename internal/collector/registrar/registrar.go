@@ -131,9 +131,9 @@ func (r *Registrar) Handle(ctx context.Context, req *Request) *dhcp6.Message {
 }
 
 func limitKey(req *Request) netip.Addr {
-	if req.Via == ViaRelay && req.Relay != nil {
-		return req.Relay.PeerAddr
-	}
+	// Always use the socket source for the per-/64 bucket.
+	// For relay traffic this limits the relay agent, not the client;
+	// per-DUID limiting (AllowDUID) bounds each individual client.
 	return req.Src.Addr()
 }
 

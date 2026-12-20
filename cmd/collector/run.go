@@ -18,6 +18,9 @@ import (
 
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/config"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/listener"
+	collapi "github.com/buraglio/ipv6-slaac-logger/internal/collector/api"
+	collmetrics "github.com/buraglio/ipv6-slaac-logger/internal/collector/metrics"
+	"github.com/buraglio/ipv6-slaac-logger/internal/collector/webhook"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/logger"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/netinfo"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/recorder"
@@ -51,7 +54,7 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 	if err != nil {
 		return err
 	}
-	sinks, cursors, err := buildSinks(cfg.Log, fac)
+	sinks, cursors, err := buildSinks(cfg.Log, fac, log)
 	if err != nil {
 		return err
 	}
@@ -60,7 +63,14 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 			s.Close()
 		}
 	}()
-	rec := &recorder.Recorder{Store: st, Fallback: sinks, Log: log}
+	var dispatchers []*webhook.Dispatcher
+	var notifyChans []chan<- event.Event
+	for _, wc := range cfg.Webhooks {
+		d := webhook.NewDispatcher(wc, log)
+		dispatchers = append(dispatchers, d)
+		notifyChans = append(notifyChans, d.Chan())
+	}
+	rec := &recorder.Recorder{Store: st, Fallback: sinks, Notify: notifyChans, Log: log}
 
 	static := map[string][]netip.Prefix{}
 	var listenIfaces []string
@@ -152,7 +162,40 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 		ready(conn.LocalAddr())
 	}
 
+	// statsFn assembles the live counter map, shared by the metrics and API servers.
+	statsFn := func() map[string]uint64 {
+		var sc []map[string]uint64
+		for _, sn := range sniffers {
+			sc = append(sc, sn.Counters())
+		}
+		out, _ := mergeCounters(
+			reg.Stats.Snapshot(),
+			map[string]uint64{"dropped": disp.Dropped.Load()},
+			tracker.Counters(), ramon.Counters(), sumCounters(sc...))
+		return out
+	}
+
 	var wg sync.WaitGroup
+
+	startTime := time.Now()
+	dbPath := filepath.Join(cfg.StateDir, "slaac-logger.db")
+
+	if cfg.Metrics.Addr != "" {
+		ms := &collmetrics.Server{Addr: cfg.Metrics.Addr, Stats: statsFn, Store: st, Log: log}
+		wg.Go(func() { _ = ms.Run(ctx) })
+	}
+	for _, d := range dispatchers {
+		dd := d
+		wg.Go(func() { dd.Run(ctx) })
+	}
+	if cfg.API.Addr != "" {
+		as := &collapi.Server{
+			Addr: cfg.API.Addr, DBPath: dbPath, Token: cfg.API.Token,
+			TLSCert: cfg.API.TLSCert, TLSKey: cfg.API.TLSKey,
+			Start: startTime, Stats: statsFn, Log: log,
+		}
+		wg.Go(func() { _ = as.Run(ctx) })
+	}
 	for i, s := range sinks {
 		f := &logger.Forwarder{Name: cursors[i], Src: st, Sink: s, Log: log}
 		wg.Go(func() { f.Run(ctx) })
@@ -215,7 +258,7 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 }
 
 // buildSinks returns one sink per output plus a stable cursor name for each.
-func buildSinks(lc config.Log, fac logger.Facility) ([]logger.Sink, []string, error) {
+func buildSinks(lc config.Log, fac logger.Facility, log *slog.Logger) ([]logger.Sink, []string, error) {
 	host, _ := os.Hostname()
 	var sinks []logger.Sink
 	var cursors []string
@@ -225,6 +268,7 @@ func buildSinks(lc config.Log, fac logger.Facility) ([]logger.Sink, []string, er
 		case "unix":
 			s = logger.NewUnixSink(o.Address, fac)
 		case "tcp":
+			log.Warn("tcp output: events sent in cleartext; consider 'tls' type", "address", o.Address)
 			s = logger.NewTCPSink(o.Address, fac, host)
 		case "tls":
 			conf := &tls.Config{ServerName: o.ServerName, MinVersion: tls.VersionTLS12}
@@ -234,6 +278,9 @@ func buildSinks(lc config.Log, fac logger.Facility) ([]logger.Sink, []string, er
 					return nil, nil, fmt.Errorf("tls output %q: %w", o.Address, err)
 				}
 				conf.ServerName = h
+			}
+			if o.CAFile == "" {
+				log.Warn("tls output: no ca_file set; using system trust store", "address", o.Address)
 			}
 			if o.CAFile != "" {
 				pem, err := os.ReadFile(o.CAFile)
