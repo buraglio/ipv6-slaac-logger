@@ -48,19 +48,19 @@ func (d *Dispatcher) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// Drain remaining events before returning.
+			// Drain remaining events, respecting ctx so retry sleeps abort.
 			for len(d.ch) > 0 {
 				e := <-d.ch
-				d.deliver(client, e)
+				d.deliver(ctx, client, e)
 			}
 			return
 		case e := <-d.ch:
-			d.deliver(client, e)
+			d.deliver(ctx, client, e)
 		}
 	}
 }
 
-func (d *Dispatcher) deliver(client *http.Client, e event.Event) {
+func (d *Dispatcher) deliver(ctx context.Context, client *http.Client, e event.Event) {
 	if !slices.Contains(d.cfg.Events, e.Type) {
 		return
 	}
@@ -71,7 +71,11 @@ func (d *Dispatcher) deliver(client *http.Client, e event.Event) {
 	backoff := time.Second
 	for attempt := 0; attempt <= d.cfg.RetryMax; attempt++ {
 		if attempt > 0 {
-			time.Sleep(backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return
+			}
 			backoff *= 2
 		}
 		req, err := http.NewRequest(http.MethodPost, d.cfg.URL, bytes.NewReader(body))

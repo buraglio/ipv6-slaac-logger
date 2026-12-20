@@ -4,13 +4,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/store"
@@ -292,7 +292,7 @@ func (s *Server) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		return hs.Shutdown(context.Background())
 	case err := <-mux:
-		if strings.Contains(err.Error(), "Server closed") {
+		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return err

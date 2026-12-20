@@ -131,3 +131,35 @@ func TestDispatcherRetriesOnFailure(t *testing.T) {
 		t.Fatalf("want ≥3 attempts, got %d", attempts.Load())
 	}
 }
+
+func TestDispatcherShutdownDoesNotBlock(t *testing.T) {
+	// Target always returns 500 → triggers retry sleep
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	// Short HTTP timeout, long retry backoff: without ctx fix, shutdown would
+	// block for RetryMax * growing backoff seconds during drain.
+	c := config.WebhookConfig{URL: srv.URL, Events: []string{event.RegAdd},
+		Token: "tok", RetryMax: 5, QueueDepth: 10, Timeout: "50ms"}
+	d := webhook.NewDispatcher(c, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Fill the queue before starting Run so events are ready to drain.
+	for i := 0; i < 5; i++ {
+		d.Enqueue(regAdd())
+	}
+
+	done := make(chan struct{})
+	go func() { d.Run(ctx); close(done) }()
+
+	time.Sleep(60 * time.Millisecond) // let dispatcher start processing one event
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run blocked on retry sleep after ctx cancel (should return within 2s)")
+	}
+}
