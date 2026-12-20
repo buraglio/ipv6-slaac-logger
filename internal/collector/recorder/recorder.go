@@ -22,8 +22,11 @@ type Committer interface {
 type Recorder struct {
 	Store    Committer
 	Fallback []logger.Sink
-	Log      *slog.Logger
-	Now      func() time.Time
+	// Notify receives events after every successful commit, non-blocking.
+	// Each channel is a webhook dispatcher's input queue.
+	Notify []chan<- event.Event
+	Log    *slog.Logger
+	Now    func() time.Time
 
 	mu        sync.Mutex
 	lastError time.Time // when the last store.error was sent
@@ -40,6 +43,14 @@ const StoreErrorInterval = time.Minute
 func (r *Recorder) Record(ctx context.Context, c store.Change) error {
 	err := r.Store.Commit(ctx, c)
 	if err == nil {
+		for _, ch := range r.Notify {
+			for _, e := range c.Events {
+				select {
+				case ch <- e:
+				default:
+				}
+			}
+		}
 		return nil
 	}
 	now := time.Now

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -109,5 +110,34 @@ func TestStoreErrorIsRateLimited(t *testing.T) {
 	errs = countLines(event.StoreError)
 	if len(errs) != 2 || !strings.Contains(errs[1], `"count":5`) {
 		t.Fatalf("store.error lines = %v, want a second one with count 5", errs)
+	}
+}
+
+func TestRecorderNotifyOnSuccess(t *testing.T) {
+	st, _ := store.Open(filepath.Join(t.TempDir(), "r.db"))
+	defer st.Close()
+	ch := make(chan event.Event, 4)
+	rec := &Recorder{Store: st, Notify: []chan<- event.Event{ch}}
+
+	e1 := event.New(event.RegAdd, time.Now())
+	e2 := event.New(event.NDNew, time.Now())
+	if err := rec.Record(context.Background(), store.Change{Events: []event.Event{e1, e2}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ch) != 2 {
+		t.Fatalf("want 2 events on notify channel, got %d", len(ch))
+	}
+	if got := <-ch; got.Type != event.RegAdd {
+		t.Errorf("first event type = %q", got.Type)
+	}
+}
+
+func TestRecorderNotifyNotCalledOnFailure(t *testing.T) {
+	ch := make(chan event.Event, 4)
+	rec := &Recorder{Store: fakeCommitter{err: errors.New("disk full")}, Notify: []chan<- event.Event{ch}}
+	e := event.New(event.RegAdd, time.Now())
+	_ = rec.Record(context.Background(), store.Change{Events: []event.Event{e}})
+	if len(ch) != 0 {
+		t.Fatalf("notify channel should be empty on store failure, got %d events", len(ch))
 	}
 }

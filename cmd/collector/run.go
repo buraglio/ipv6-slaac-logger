@@ -20,6 +20,7 @@ import (
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/listener"
 	collapi "github.com/buraglio/ipv6-slaac-logger/internal/collector/api"
 	collmetrics "github.com/buraglio/ipv6-slaac-logger/internal/collector/metrics"
+	"github.com/buraglio/ipv6-slaac-logger/internal/collector/webhook"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/logger"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/netinfo"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/recorder"
@@ -62,7 +63,14 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 			s.Close()
 		}
 	}()
-	rec := &recorder.Recorder{Store: st, Fallback: sinks, Log: log}
+	var dispatchers []*webhook.Dispatcher
+	var notifyChans []chan<- event.Event
+	for _, wc := range cfg.Webhooks {
+		d := webhook.NewDispatcher(wc, log)
+		dispatchers = append(dispatchers, d)
+		notifyChans = append(notifyChans, d.Chan())
+	}
+	rec := &recorder.Recorder{Store: st, Fallback: sinks, Notify: notifyChans, Log: log}
 
 	static := map[string][]netip.Prefix{}
 	var listenIfaces []string
@@ -175,6 +183,10 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 	if cfg.Metrics.Addr != "" {
 		ms := &collmetrics.Server{Addr: cfg.Metrics.Addr, Stats: statsFn, Store: st, Log: log}
 		wg.Go(func() { _ = ms.Run(ctx) })
+	}
+	for _, d := range dispatchers {
+		dd := d
+		wg.Go(func() { dd.Run(ctx) })
 	}
 	if cfg.API.Addr != "" {
 		as := &collapi.Server{
