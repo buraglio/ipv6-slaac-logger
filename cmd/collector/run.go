@@ -51,7 +51,7 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 	if err != nil {
 		return err
 	}
-	sinks, cursors, err := buildSinks(cfg.Log, fac)
+	sinks, cursors, err := buildSinks(cfg.Log, fac, log)
 	if err != nil {
 		return err
 	}
@@ -215,7 +215,7 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 }
 
 // buildSinks returns one sink per output plus a stable cursor name for each.
-func buildSinks(lc config.Log, fac logger.Facility) ([]logger.Sink, []string, error) {
+func buildSinks(lc config.Log, fac logger.Facility, log *slog.Logger) ([]logger.Sink, []string, error) {
 	host, _ := os.Hostname()
 	var sinks []logger.Sink
 	var cursors []string
@@ -225,6 +225,7 @@ func buildSinks(lc config.Log, fac logger.Facility) ([]logger.Sink, []string, er
 		case "unix":
 			s = logger.NewUnixSink(o.Address, fac)
 		case "tcp":
+			log.Warn("tcp output: events sent in cleartext; consider 'tls' type", "address", o.Address)
 			s = logger.NewTCPSink(o.Address, fac, host)
 		case "tls":
 			conf := &tls.Config{ServerName: o.ServerName, MinVersion: tls.VersionTLS12}
@@ -234,6 +235,9 @@ func buildSinks(lc config.Log, fac logger.Facility) ([]logger.Sink, []string, er
 					return nil, nil, fmt.Errorf("tls output %q: %w", o.Address, err)
 				}
 				conf.ServerName = h
+			}
+			if o.CAFile == "" {
+				log.Warn("tls output: no ca_file set; using system trust store", "address", o.Address)
 			}
 			if o.CAFile != "" {
 				pem, err := os.ReadFile(o.CAFile)

@@ -653,3 +653,36 @@ func TestConfirmedNDMACKept(t *testing.T) {
 		t.Fatalf("events = %v", got)
 	}
 }
+
+func TestRelayRateLimitByRelaySrc(t *testing.T) {
+	e := newEnv(t)
+	// Broader relay prefix so both test client addresses are allowed.
+	e.r.Policy = &PrefixPolicy{
+		OnLink:  func(string) []netip.Prefix { return []netip.Prefix{onLink} },
+		Relay:   []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")},
+		Unicast: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")},
+	}
+	// Per-/64 burst=1: only one request from the same relay source /64 is allowed.
+	e.r.Limits = NewLimiter(Limits{
+		Global:    Rate{PerSecond: 1000, Burst: 1000},
+		PerPrefix: Rate{PerSecond: 0, Burst: 1},
+		PerDUID:   Rate{PerSecond: 1000, Burst: 1000},
+	})
+
+	// Two clients behind the same relay (Src = relayAddr = 2001:db8:ffff::1).
+	addr1 := netip.MustParseAddr("2001:db8:10::1")
+	addr2 := netip.MustParseAddr("2001:db8:20::1") // different /64 from addr1
+	duid2 := dhcp6.NewDUIDLL(net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01})
+
+	req1 := relayReq(inform(t, addr1, testDUID, 7200), addr1)
+	req2 := relayReq(inform(t, addr2, duid2, 7200), addr2)
+
+	if e.r.Handle(ctx, req1) == nil {
+		t.Fatal("first relay request should succeed")
+	}
+	// After fix: second from same relay /64 is blocked.
+	// Before fix: succeeds because limitKey uses PeerAddr (different client /64s).
+	if e.r.Handle(ctx, req2) != nil {
+		t.Fatal("second relay request from same relay source should be rate-limited")
+	}
+}
