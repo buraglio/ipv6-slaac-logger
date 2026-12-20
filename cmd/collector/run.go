@@ -18,6 +18,7 @@ import (
 
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/config"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/listener"
+	collmetrics "github.com/buraglio/ipv6-slaac-logger/internal/collector/metrics"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/logger"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/netinfo"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/recorder"
@@ -152,7 +153,25 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 		ready(conn.LocalAddr())
 	}
 
+	// statsFn assembles the live counter map, shared by the metrics and API servers.
+	statsFn := func() map[string]uint64 {
+		var sc []map[string]uint64
+		for _, sn := range sniffers {
+			sc = append(sc, sn.Counters())
+		}
+		out, _ := mergeCounters(
+			reg.Stats.Snapshot(),
+			map[string]uint64{"dropped": disp.Dropped.Load()},
+			tracker.Counters(), ramon.Counters(), sumCounters(sc...))
+		return out
+	}
+
 	var wg sync.WaitGroup
+
+	if cfg.Metrics.Addr != "" {
+		ms := &collmetrics.Server{Addr: cfg.Metrics.Addr, Stats: statsFn, Store: st, Log: log}
+		wg.Go(func() { _ = ms.Run(ctx) })
+	}
 	for i, s := range sinks {
 		f := &logger.Forwarder{Name: cursors[i], Src: st, Sink: s, Log: log}
 		wg.Go(func() { f.Run(ctx) })

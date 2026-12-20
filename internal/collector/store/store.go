@@ -519,6 +519,26 @@ func (s *Store) querySightings(ctx context.Context, q string, args ...any) ([]Si
 }
 
 // Sightings returns all sightings, omitting expired ones unless includeExpired.
+// AllBindings returns all current bindings ordered by first_seen.
+func (s *Store) AllBindings(ctx context.Context) ([]Binding, error) {
+	return s.queryBindings(ctx, `SELECT `+bindingSelectCols+` FROM bindings ORDER BY first_seen`)
+}
+
+// ActiveBindingCount returns the number of bindings that have not yet expired.
+func (s *Store) ActiveBindingCount(ctx context.Context) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bindings WHERE expires_at > ?`,
+		time.Now().UnixMilli()).Scan(&n)
+	return n, err
+}
+
+// LiveSightingCount returns the number of non-expired sightings.
+func (s *Store) LiveSightingCount(ctx context.Context) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sightings WHERE expired = 0`).Scan(&n)
+	return n, err
+}
+
 func (s *Store) Sightings(ctx context.Context, includeExpired bool) ([]Sighting, error) {
 	q := `SELECT ` + sightingCols + ` FROM sightings`
 	if !includeExpired {
