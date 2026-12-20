@@ -434,6 +434,11 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, limit int) ([]St
 	return s.queryEvents(ctx, `SELECT id, body FROM events WHERE id > ? ORDER BY id LIMIT ?`, afterID, limit)
 }
 
+// RecentEvents returns the most recent limit events, newest first.
+func (s *Store) RecentEvents(ctx context.Context, limit int) ([]StoredEvent, error) {
+	return s.queryEvents(ctx, `SELECT id, body FROM events ORDER BY id DESC LIMIT ?`, limit)
+}
+
 // EventsWhere returns events where field equals value within [from, to].
 // A zero from or to leaves that side unbounded.
 func (s *Store) EventsWhere(ctx context.Context, field, value string, from, to time.Time) ([]StoredEvent, error) {

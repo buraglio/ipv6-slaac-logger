@@ -18,6 +18,7 @@ import (
 
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/config"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/listener"
+	collapi "github.com/buraglio/ipv6-slaac-logger/internal/collector/api"
 	collmetrics "github.com/buraglio/ipv6-slaac-logger/internal/collector/metrics"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/logger"
 	"github.com/buraglio/ipv6-slaac-logger/internal/collector/netinfo"
@@ -168,9 +169,20 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func(n
 
 	var wg sync.WaitGroup
 
+	startTime := time.Now()
+	dbPath := filepath.Join(cfg.StateDir, "slaac-logger.db")
+
 	if cfg.Metrics.Addr != "" {
 		ms := &collmetrics.Server{Addr: cfg.Metrics.Addr, Stats: statsFn, Store: st, Log: log}
 		wg.Go(func() { _ = ms.Run(ctx) })
+	}
+	if cfg.API.Addr != "" {
+		as := &collapi.Server{
+			Addr: cfg.API.Addr, DBPath: dbPath, Token: cfg.API.Token,
+			TLSCert: cfg.API.TLSCert, TLSKey: cfg.API.TLSKey,
+			Start: startTime, Stats: statsFn, Log: log,
+		}
+		wg.Go(func() { _ = as.Run(ctx) })
 	}
 	for i, s := range sinks {
 		f := &logger.Forwarder{Name: cursors[i], Src: st, Sink: s, Log: log}
