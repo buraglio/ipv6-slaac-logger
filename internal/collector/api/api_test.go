@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ func newServer(t *testing.T) (*api.Server, *store.Store) {
 		Stats:  func() map[string]uint64 { return map[string]uint64{"received": 1} },
 		Log:    slog.Default(),
 	}
+	t.Cleanup(func() { srv.Close() })
 	return srv, st
 }
 
@@ -193,5 +195,170 @@ func TestAPIWarnNonLoopbackNoTLS(t *testing.T) {
 	_ = srv.Run(ctx) // returns after ctx cancelled
 	if !strings.Contains(buf.String(), "non-loopback") {
 		t.Errorf("expected non-loopback warning, got: %s", buf.String())
+	}
+}
+
+func TestEventPaginationAndTimeFilters(t *testing.T) {
+	srv, st := newServer(t)
+	t0 := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 4; i++ {
+		e := event.New(event.NDNew, t0.Add(time.Duration(i)*time.Minute))
+		e.Addr = "2001:db8::1"
+		if err := st.Commit(context.Background(), store.Change{Events: []event.Event{e}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, filter := range []string{"", "&addr=2001:db8::1"} {
+		path := "/v1/events?limit=1&from=2026-11-08T12:01:00Z&to=2026-11-08T12:02:00Z" + filter
+		w := get(t, srv, path, testToken)
+		var first []event.Event
+		if err := json.Unmarshal(w.Body.Bytes(), &first); err != nil || len(first) != 1 || !first[0].TS.Equal(t0.Add(2*time.Minute)) {
+			t.Fatalf("first page: %s %v", w.Body.String(), err)
+		}
+		cursor := w.Header().Get("X-Next-Cursor")
+		if cursor == "" {
+			t.Fatal("missing cursor")
+		}
+		w = get(t, srv, path+"&before="+cursor, testToken)
+		var second []event.Event
+		if err := json.Unmarshal(w.Body.Bytes(), &second); err != nil || len(second) != 1 || !second[0].TS.Equal(t0.Add(time.Minute)) {
+			t.Fatalf("second page: %s %v", w.Body.String(), err)
+		}
+	}
+	for _, path := range []string{"/v1/events?from=bad", "/v1/events?before=0", "/v1/events?from=2026-11-09T00:00:00Z&to=2026-11-08T00:00:00Z", "/v1/events?addr=::1&mac=aa"} {
+		if w := get(t, srv, path, testToken); w.Code != 400 {
+			t.Errorf("%s: %d", path, w.Code)
+		}
+	}
+}
+
+func TestIPv6Listeners(t *testing.T) {
+	for _, host := range []string{"::1", "::"} {
+		t.Run(host, func(t *testing.T) {
+			ln, err := net.Listen("tcp6", net.JoinHostPort(host, "0"))
+			if err != nil {
+				t.Skipf("IPv6 unavailable: %v", err)
+			}
+			addr := ln.Addr().String()
+			ln.Close()
+			srv, _ := newServer(t)
+			srv.Addr = addr
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- srv.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("server: %v", err)
+				}
+			}()
+			_, port, _ := net.SplitHostPort(addr)
+			client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: time.Second}
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				req, _ := http.NewRequest("GET", "http://"+net.JoinHostPort("::1", port)+"/v1/status", nil)
+				req.Header.Set("Authorization", "Bearer "+testToken)
+				resp, err := client.Do(req)
+				if err == nil {
+					resp.Body.Close()
+					if resp.StatusCode != 200 {
+						t.Fatalf("status %d", resp.StatusCode)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("IPv6 request: %v", err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestCollectionPagination(t *testing.T) {
+	srv, st := newServer(t)
+	now := time.Now()
+	for _, addr := range []string{"2001:db8::1", "2001:db8::2"} {
+		if err := st.Commit(context.Background(), store.Change{Put: []store.Binding{{Addr: netip.MustParseAddr(addr), DUID: "00:03", FirstSeen: now, LastSeen: now, ExpiresAt: now.Add(time.Hour)}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{"/v1/bindings?limit=1&offset=1", "/v1/bindings?duid=0003&limit=1&offset=1"} {
+		w := get(t, srv, path, testToken)
+		var got []store.Binding
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != 1 || got[0].Addr.String() != "2001:db8::2" {
+			t.Fatalf("%s: %s (%v)", path, w.Body.String(), err)
+		}
+	}
+	for _, path := range []string{"/v1/bindings?limit=0", "/v1/sightings?offset=-1", "/v1/hosts?addr=::1&limit=1001"} {
+		if w := get(t, srv, path, testToken); w.Code != 400 {
+			t.Errorf("%s: %d", path, w.Code)
+		}
+	}
+}
+
+func TestIdentityNormalizationAndValidation(t *testing.T) {
+	srv, st := newServer(t)
+	now := time.Now().UTC()
+	b := store.Binding{Addr: netip.MustParseAddr("2001:db8::1"), DUID: "00:03:00:01:aa:bb:cc:dd:ee:ff", MAC: "aa:bb:cc:dd:ee:ff", FirstSeen: now, LastSeen: now, ExpiresAt: now.Add(time.Hour)}
+	if err := st.Commit(context.Background(), store.Change{Put: []store.Binding{b}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1/bindings?mac=AA-BB-CC-DD-EE-FF", "/v1/bindings?duid=00030001AABBCCDDEEFF", "/v1/bindings?duid=00:03:00:01:AA:BB:CC:DD:EE:FF"} {
+		w := get(t, srv, path, testToken)
+		var got []store.Binding
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != 1 {
+			t.Errorf("%s: %s (%v)", path, w.Body.String(), err)
+		}
+	}
+	for _, path := range []string{"/v1/bindings?mac=bogus", "/v1/bindings?mac=aa:bb:cc:dd:ee:ff:00:11", "/v1/bindings?duid=0:003", "/v1/bindings?duid=00", "/v1/bindings?duid=xyz"} {
+		if w := get(t, srv, path, testToken); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d", path, w.Code)
+		}
+	}
+}
+
+func TestRouterAPI(t *testing.T) {
+	srv, st := newServer(t)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r := store.Router{Link: "eth0", MAC: "aa:bb:cc:dd:ee:ff", Addr: netip.MustParseAddr("fe80::1"), FirstSeen: now, LastSeen: now}
+	if err := st.Commit(context.Background(), store.Change{PutRouters: []store.Router{r}}); err != nil {
+		t.Fatal(err)
+	}
+	w := get(t, srv, "/v1/routers?limit=1&since=2026-01-01T00:00:00Z", testToken)
+	var got []store.Router
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != 1 || got[0].Addr != r.Addr {
+		t.Fatalf("routers: %s (%v)", w.Body.String(), err)
+	}
+	if w := get(t, srv, "/v1/routers?since=bad", testToken); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestPoolConcurrentRequestsAndClose(t *testing.T) {
+	srv, _ := newServer(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", "/v1/bindings", nil)
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			srv.ServeHTTP(w, req)
+			if w.Code != 200 {
+				t.Errorf("status %d", w.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w := get(t, srv, "/v1/bindings", testToken); w.Code != 500 {
+		t.Fatalf("after close: %d", w.Code)
 	}
 }

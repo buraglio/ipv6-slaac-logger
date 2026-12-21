@@ -244,7 +244,12 @@ func open(dsn string, initSchema bool) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open: %w", err)
 	}
-	db.SetMaxOpenConns(1) // single writer; see plan notes on batching
+	if initSchema {
+		db.SetMaxOpenConns(1) // serialize writes
+	} else {
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(4)
+	}
 	if initSchema {
 		if _, err := db.Exec(schema); err != nil {
 			db.Close()
@@ -564,13 +569,19 @@ func (s *Store) SightingsWhere(ctx context.Context, field, value string) ([]Sigh
 // Routers returns the observed routers last seen at or after since (the zero
 // time returns all of them).
 func (s *Store) Routers(ctx context.Context, since time.Time) ([]Router, error) {
+	return s.RouterPage(ctx, since, -1, 0)
+}
+
+// RouterPage returns a bounded page of observed routers.
+func (s *Store) RouterPage(ctx context.Context, since time.Time, limit, offset int) ([]Router, error) {
 	q := `SELECT ` + routerCols + ` FROM routers`
 	var args []any
 	if !since.IsZero() {
 		q += ` WHERE last_seen >= ?`
 		args = append(args, since.UnixMilli())
 	}
-	rows, err := s.db.QueryContext(ctx, q+` ORDER BY link, vlan, mac, addr`, args...)
+	args = append(args, limit, offset)
+	rows, err := s.db.QueryContext(ctx, q+` ORDER BY link, vlan, mac, addr LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -598,12 +609,16 @@ func (s *Store) Routers(ctx context.Context, since time.Time) ([]Router, error) 
 
 // HostsWhere returns hosts-view rows where field ("addr", "mac", "duid") equals value.
 func (s *Store) HostsWhere(ctx context.Context, field, value string) ([]Host, error) {
+	return s.HostsPage(ctx, field, value, -1, 0)
+}
+
+func (s *Store) HostsPage(ctx context.Context, field, value string, limit, offset int) ([]Host, error) {
 	col, ok := hostFields[field]
 	if !ok {
 		return nil, fmt.Errorf("store: invalid lookup field %q", field)
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT addr, duid, host, mac, mac_src, link, vlan, first_seen, last_seen FROM hosts WHERE `+col+` = ? ORDER BY first_seen, addr`, value)
+		`SELECT addr, duid, host, mac, mac_src, link, vlan, first_seen, last_seen FROM hosts WHERE `+col+` = ? ORDER BY first_seen, addr, mac, link, vlan LIMIT ? OFFSET ?`, value, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -645,4 +660,66 @@ func (s *Store) PurgeStaleBefore(ctx context.Context, t time.Time) (sightings, r
 		}
 	}
 	return n[0], n[1], tx.Commit()
+}
+
+// EventPage returns matching events in descending insertion order. beforeID is an
+// exclusive cursor; zero starts at the newest event.
+func (s *Store) EventPage(ctx context.Context, field, value string, from, to time.Time, beforeID int64, limit int) ([]StoredEvent, error) {
+	q := `SELECT id, body FROM events WHERE 1=1`
+	args := []any{}
+	if field != "" {
+		col, ok := lookupFields[field]
+		if !ok {
+			return nil, fmt.Errorf("invalid lookup field")
+		}
+		q += ` AND ` + col + ` = ?`
+		args = append(args, value)
+	}
+	if !from.IsZero() {
+		q += ` AND ts >= ?`
+		args = append(args, from.UnixMilli())
+	}
+	if !to.IsZero() {
+		q += ` AND ts <= ?`
+		args = append(args, to.UnixMilli())
+	}
+	if beforeID > 0 {
+		q += ` AND id < ?`
+		args = append(args, beforeID)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	return s.queryEvents(ctx, q, args...)
+}
+
+// BindingPage and SightingPage bound collection responses.
+func (s *Store) BindingPage(ctx context.Context, field, value string, limit, offset int) ([]Binding, error) {
+	q := `SELECT ` + bindingSelectCols + ` FROM bindings WHERE 1=1`
+	args := []any{}
+	if field != "" {
+		col, ok := lookupFields[field]
+		if !ok {
+			return nil, fmt.Errorf("invalid lookup field")
+		}
+		q += ` AND ` + col + ` = ?`
+		args = append(args, value)
+	}
+	q += ` ORDER BY first_seen, addr LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	return s.queryBindings(ctx, q, args...)
+}
+func (s *Store) SightingPage(ctx context.Context, field, value string, limit, offset int) ([]Sighting, error) {
+	q := `SELECT ` + sightingCols + ` FROM sightings WHERE expired = 0`
+	args := []any{}
+	if field != "" {
+		col, ok := sightingFields[field]
+		if !ok {
+			return nil, fmt.Errorf("invalid lookup field")
+		}
+		q += ` AND ` + col + ` = ?`
+		args = append(args, value)
+	}
+	q += ` ORDER BY first_seen, mac, addr, link, vlan LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	return s.querySightings(ctx, q, args...)
 }
