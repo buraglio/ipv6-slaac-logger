@@ -334,12 +334,22 @@ at startup if the address is non-loopback and no TLS certificate is configured.
 
 | Endpoint | Description |
 |---|---|
-| `GET /v1/bindings[?addr=\|mac=\|duid=]` | Current RFC 9686 bindings; no filter returns all |
-| `GET /v1/sightings[?addr=\|mac=]` | Live ND + ARP sightings; no filter returns all |
+| `GET /v1/bindings[?addr=\|mac=\|duid=]` | Current RFC 9686 bindings |
+| `GET /v1/sightings[?addr=\|mac=]` | Live ND + ARP sightings |
 | `GET /v1/events?addr=\|mac=\|duid=[&from=&to=]` | Event history with time range |
 | `GET /v1/events[?limit=N]` | Most recent N events (default 100, max 1000) |
 | `GET /v1/hosts?addr=\|mac=\|duid=` | Joined binding + sighting view |
+| `GET /v1/routers[?since=]` | Observed routers, optionally filtered by RFC 3339 last-seen time |
 | `GET /v1/status` | Counters snapshot + uptime |
+
+Collection endpoints default to 100 results and accept `limit` (1–1000).
+Bindings, sightings, hosts, and routers accept a zero-based `offset`; concurrent changes
+can shift offset pages. Events accept `from` and `to` (inclusive RFC 3339
+timestamps) with or without an identity filter. Events are ordered by insertion
+ID, newest first. If `X-Next-Cursor` is present, pass its value as `before` to
+fetch the next page. Supply at most one identity filter. MAC addresses accept
+standard MAC formats; DUIDs accept plain or colon-separated hexadecimal. IPv6 literal listen
+addresses use IPv6-only sockets; `[::1]:8686` binds IPv6 loopback.
 
 Use this endpoint for NetBox/Nautobot pull-based IPAM sync: a Nautobot Job or
 custom script calls `GET /v1/bindings` and upserts IP Address records on a
